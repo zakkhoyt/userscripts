@@ -3343,6 +3343,7 @@
      *     * rating: 4.4 / 653
      *     * color: Beige-4 Rolls   (one line per variant dimension, named)
      *     * size: 15 yards
+     *     * weight: 1.2 lbs        ("~ 1.4 lbs" when only the package weight is listed)
      *     * store: [Visit the OK TAPE Store](url)
      * Each detail line is omitted when its underlying field is unavailable.
      * @param {object} productData - Toolkit product-data object
@@ -3390,6 +3391,11 @@
                     lines.push(`  * ${entry.dimension}: ${entry.value}`);
                 }
             });
+        }
+        if (productData.weight) {
+            // "~" marks a package weight: it includes the packaging, so it's only approximate
+            const prefix = productData.weight.source === 'package' ? '~ ' : '';
+            lines.push(`  * weight: ${prefix}${productData.weight.text}`);
         }
         if (productData.store && productData.store.url) {
             // The byline is either a brand storefront ("store") or a brand search ("search",

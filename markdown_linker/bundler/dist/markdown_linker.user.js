@@ -669,7 +669,8 @@
         const priceData = extractProductPriceData(doc);
         const imageData = extractProductImageData(doc);
         const variant = extractProductVariant(doc);
-        const variants = extractProductVariants(doc);
+        const variants = extractProductVariants(doc, asin);
+        const weight = extractProductWeight(doc);
         const availability = extractProductAvailability(doc);
         const shipping = extractProductShipping(doc);
         const delivery = extractProductDelivery(doc);
@@ -687,6 +688,7 @@
           images: imageData,
           variant,
           variants,
+          weight,
           availability,
           shipping,
           delivery,
@@ -702,23 +704,82 @@
         };
         return productData;
       }
-      function extractProductVariants(doc) {
-        const out = [];
-        try {
-          const spans = safeQueryAll('span[id^="inline-twister-expanded-dimension-text-"]', doc);
-          for (const span of spans) {
-            const id = span && span.id || "";
-            const match = id.match(/^inline-twister-expanded-dimension-text-(.+?)_name$/);
-            if (!match) continue;
-            const dimension = match[1];
-            const value = safeText(span);
-            if (dimension && value) {
-              out.push({ dimension, value });
+      function extractProductVariants(doc, asin = null) {
+        const values = /* @__PURE__ */ new Map();
+        const add = (dimension, value) => {
+          const text = (value || "").replace(/\s+/g, " ").trim();
+          if (dimension && text && !values.has(dimension)) values.set(dimension, text);
+        };
+        for (const span of safeQueryAll('span[id^="inline-twister-expanded-dimension-text-"]', doc)) {
+          const match = span.id.match(/^inline-twister-expanded-dimension-text-(.+?)_name$/);
+          if (match) add(match[1], safeText(span));
+        }
+        for (const row of safeQueryAll('[id^="variation_"]', doc)) {
+          const match = row.id.match(/^variation_(.+?)_name$/);
+          if (!match) continue;
+          add(match[1], safeText(safeQuery(".selection", row)));
+          const select = safeQuery("select", row);
+          const option = select && select.options[select.selectedIndex];
+          if (option && option.value && option.value !== "-1") add(match[1], safeText(option));
+        }
+        const dimensions = extractEmbeddedJSON(doc, "dimensions");
+        const table = extractEmbeddedJSON(doc, "dimensionValuesDisplayData");
+        const selected = asin && table && table[asin];
+        if (Array.isArray(dimensions) && Array.isArray(selected) && dimensions.length === selected.length) {
+          dimensions.forEach((name, index) => add(String(name).replace(/_name$/, ""), selected[index]));
+        }
+        return Array.from(values, ([dimension, value]) => ({ dimension, value }));
+      }
+      function extractEmbeddedJSON(doc, key) {
+        const start = new RegExp(`"${key}"\\s*:\\s*(?=[\\[{])`);
+        for (const script of safeQueryAll("script:not([src])", doc)) {
+          const text = script.textContent || "";
+          const match = start.exec(text);
+          if (!match) continue;
+          const from = match.index + match[0].length;
+          let depth = 0;
+          let inString = false;
+          for (let i = from; i < text.length; i++) {
+            const char = text[i];
+            if (inString) {
+              if (char === "\\") i++;
+              else if (char === '"') inString = false;
+            } else if (char === '"') {
+              inString = true;
+            } else if (char === "{" || char === "[") {
+              depth++;
+            } else if ((char === "}" || char === "]") && --depth === 0) {
+              try {
+                return JSON.parse(text.slice(from, i + 1));
+              } catch (error) {
+                break;
+              }
             }
           }
-        } catch (error) {
         }
-        return out;
+        return null;
+      }
+      function extractProductWeight(doc) {
+        const amount = "(\\d+(?:[.,]\\d+)?)\\s*(pounds?|lbs?|ounces?|oz|kilograms?|kgs?|grams?|g)\\b";
+        const parse = (text, prefix, source) => {
+          const match = new RegExp(prefix + amount, "i").exec(text || "");
+          if (!match) return null;
+          const value = parseFloat(match[1].replace(/,(?=\d{3}\b)/, "").replace(",", "."));
+          const name = match[2].toLowerCase();
+          const unit = /^(p|l)/.test(name) ? "lbs" : /^o/.test(name) ? "oz" : /^k/.test(name) ? "kg" : "g";
+          return value > 0 ? { text: `${value} ${unit}`, value, unit, source } : null;
+        };
+        const texts = (selector) => safeQueryAll(selector, doc).map((element) => (element.textContent || "").replace(/[\u200e\u200f]/g, "").replace(/\s+/g, " ").trim());
+        const rows = texts("tr:not(:has(tr)), li:not(:has(li))").filter((text) => text.length < 250);
+        const prose = texts("#feature-bullets li, #productFactsDesktopExpander li, #productDescription, #aplus p");
+        const first = (list, prefix, source) => {
+          for (const text of list) {
+            const weight = parse(text, prefix, source);
+            if (weight) return weight;
+          }
+          return null;
+        };
+        return first(rows, "^item weight\\W*", "item") || first(rows, "^(?:product|item) dimensions\\b.*;\\s*", "item") || first(prose, "\\b(?:weighs|(?:item|product|net) weight)\\W*(?:(?:is|only|just|about|around|approx(?:\\.|imately)?)\\W*)*", "text") || first(rows, "^package weight\\W*", "package") || first(rows, "^package dimensions\\b.*;\\s*", "package");
       }
       function deliveryTimeToDays(text) {
         if (!text || typeof text !== "string") {
@@ -1156,6 +1217,7 @@
         extractProductImageData,
         extractProductImageID,
         extractProductVariants,
+        extractProductWeight,
         extractProductAvailability,
         extractProductShipping,
         extractProductDelivery,
@@ -5979,6 +6041,10 @@ ${document.documentElement.outerHTML}`;
             lines.push(`  * ${entry.dimension}: ${entry.value}`);
           }
         });
+      }
+      if (productData.weight) {
+        const prefix = productData.weight.source === "package" ? "~ " : "";
+        lines.push(`  * weight: ${prefix}${productData.weight.text}`);
       }
       if (productData.store && productData.store.url) {
         const isSearch = productData.store.kind === "search";
