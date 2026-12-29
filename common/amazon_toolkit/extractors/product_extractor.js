@@ -63,6 +63,8 @@
  *     value: 'White',
  *     selected: true
  *   },
+ *   variants: [{ dimension: 'color', value: 'White' }, { dimension: 'size', value: '15 yards' }],
+ *   weight: { text: '1.2 lbs', value: 1.2, unit: 'lbs', source: 'item' },
  *   availability: 'In Stock',
  *   shipping: 'FREE delivery',
  *   rating: {
@@ -124,7 +126,8 @@ function extractProductData(source, url) {
     const priceData = extractProductPriceData(doc);
     const imageData = extractProductImageData(doc);
     const variant = extractProductVariant(doc);
-    const variants = extractProductVariants(doc);
+    const variants = extractProductVariants(doc, asin);
+    const weight = extractProductWeight(doc);
     const availability = extractProductAvailability(doc);
     const shipping = extractProductShipping(doc);
     const delivery = extractProductDelivery(doc);
@@ -144,6 +147,7 @@ function extractProductData(source, url) {
         images: imageData,
         variant,
         variants,
+        weight,
         availability,
         shipping,
         delivery,
@@ -164,36 +168,131 @@ function extractProductData(source, url) {
 /**
  * Extracts ALL selected variant dimensions (color, size, style, …) for the current ASIN.
  *
- * Amazon renders each selected dimension as a span whose id is
- * `inline-twister-expanded-dimension-text-<dimension>_name` (e.g. `…-color_name`), with the
- * human value as text (e.g. "Beige-4 Rolls"). Variant combinations are usually distinct child
- * ASINs (see docs/.../AMAZON_URL_ANATOMY.md §Product Variants), so this reads the dimensions
- * selected on the current page.
+ * Amazon mixes layouts, even within one page (e.g. color as buttons, size as a drop-down), so each
+ * dimension is read from the first of these that has a value:
+ *   1. Inline twister: `span#inline-twister-expanded-dimension-text-<dimension>_name`
+ *   2. Older button layout: `#variation_<dimension>_name .selection`
+ *   3. Drop-down layout: the chosen `<option>` in `#variation_<dimension>_name select`
+ *   4. The page's embedded variant table (`dimensions` + `dimensionValuesDisplayData[asin]`)
  *
  * @param {Document} doc - DOM document
+ * @param {string|null} [asin] - ASIN of the current page; needed for the embedded-table fallback
  * @returns {Array<{dimension: string, value: string}>} Ordered dimensions ([] when none)
  *
  * @example
  * // Returns: [{ dimension: 'color', value: 'Beige-4 Rolls' }, { dimension: 'size', value: '15 yards' }]
  */
-function extractProductVariants(doc) {
-    const out = [];
-    try {
-        const spans = safeQueryAll('span[id^="inline-twister-expanded-dimension-text-"]', doc);
-        for (const span of spans) {
-            const id = (span && span.id) || '';
-            const match = id.match(/^inline-twister-expanded-dimension-text-(.+?)_name$/);
-            if (!match) continue;
-            const dimension = match[1];
-            const value = safeText(span);
-            if (dimension && value) {
-                out.push({ dimension, value });
+function extractProductVariants(doc, asin = null) {
+    const values = new Map();
+    const add = (dimension, value) => {
+        const text = (value || '').replace(/\s+/g, ' ').trim();
+        if (dimension && text && !values.has(dimension)) values.set(dimension, text);
+    };
+
+    for (const span of safeQueryAll('span[id^="inline-twister-expanded-dimension-text-"]', doc)) {
+        const match = span.id.match(/^inline-twister-expanded-dimension-text-(.+?)_name$/);
+        if (match) add(match[1], safeText(span));
+    }
+
+    for (const row of safeQueryAll('[id^="variation_"]', doc)) {
+        const match = row.id.match(/^variation_(.+?)_name$/);
+        if (!match) continue;
+        add(match[1], safeText(safeQuery('.selection', row)));
+        const select = safeQuery('select', row);
+        const option = select && select.options[select.selectedIndex];
+        // The placeholder ("Select") has the value "-1"
+        if (option && option.value && option.value !== '-1') add(match[1], safeText(option));
+    }
+
+    const dimensions = extractEmbeddedJSON(doc, 'dimensions');
+    const table = extractEmbeddedJSON(doc, 'dimensionValuesDisplayData');
+    const selected = asin && table && table[asin];
+    if (Array.isArray(dimensions) && Array.isArray(selected) && dimensions.length === selected.length) {
+        dimensions.forEach((name, index) => add(String(name).replace(/_name$/, ''), selected[index]));
+    }
+
+    return Array.from(values, ([dimension, value]) => ({ dimension, value }));
+}
+
+/**
+ * Reads a JSON object or array assigned to `"key" :` inside one of the page's inline scripts.
+ * @param {Document} doc - DOM document
+ * @param {string} key - Property name, e.g. "dimensionValuesDisplayData"
+ * @returns {Object|Array|null} Parsed value, or null when missing or malformed
+ */
+function extractEmbeddedJSON(doc, key) {
+    const start = new RegExp(`"${key}"\\s*:\\s*(?=[\\[{])`);
+    for (const script of safeQueryAll('script:not([src])', doc)) {
+        const text = script.textContent || '';
+        const match = start.exec(text);
+        if (!match) continue;
+        const from = match.index + match[0].length;
+        let depth = 0;
+        let inString = false;
+        for (let i = from; i < text.length; i++) {
+            const char = text[i];
+            if (inString) {
+                if (char === '\\') i++;
+                else if (char === '"') inString = false;
+            } else if (char === '"') {
+                inString = true;
+            } else if (char === '{' || char === '[') {
+                depth++;
+            } else if ((char === '}' || char === ']') && --depth === 0) {
+                try {
+                    return JSON.parse(text.slice(from, i + 1));
+                } catch (error) {
+                    break;
+                }
             }
         }
-    } catch (error) {
-        // Variants are optional
     }
-    return out;
+    return null;
+}
+
+/**
+ * Extracts the product's weight, from the most to the least trustworthy source:
+ *   1. `item`: an "Item Weight" row, or a weight listed with the product (not package) dimensions
+ *   2. `text`: the bullets or description, only when worded as the product's own weight
+ *      ("weighs 2 lbs", "net weight: 900 g"), so a wearer's weight range is never picked up
+ *   3. `package`: the weight listed with the package dimensions. It includes the packaging and
+ *      may not change with the selected variant
+ *
+ * @param {Document} doc - DOM document
+ * @returns {{text: string, value: number, unit: string, source: 'item'|'text'|'package'}|null}
+ *
+ * @example
+ * // Returns: { text: '16.35 lbs', value: 16.35, unit: 'lbs', source: 'package' }
+ */
+function extractProductWeight(doc) {
+    const amount = '(\\d+(?:[.,]\\d+)?)\\s*(pounds?|lbs?|ounces?|oz|kilograms?|kgs?|grams?|g)\\b';
+    const parse = (text, prefix, source) => {
+        const match = new RegExp(prefix + amount, 'i').exec(text || '');
+        if (!match) return null;
+        const value = parseFloat(match[1].replace(/,(?=\d{3}\b)/, '').replace(',', '.'));
+        const name = match[2].toLowerCase();
+        const unit = /^(p|l)/.test(name) ? 'lbs' : /^o/.test(name) ? 'oz' : /^k/.test(name) ? 'kg' : 'g';
+        return value > 0 ? { text: `${value} ${unit}`, value, unit, source } : null;
+    };
+    const texts = (selector) => safeQueryAll(selector, doc)
+        .map((element) => (element.textContent || '').replace(/[\u200e\u200f]/g, '').replace(/\s+/g, ' ').trim());
+
+    // Rows only: a nested table or list would mix several properties together
+    const rows = texts('tr:not(:has(tr)), li:not(:has(li))').filter((text) => text.length < 250);
+    const prose = texts('#feature-bullets li, #productFactsDesktopExpander li, #productDescription, #aplus p');
+    const first = (list, prefix, source) => {
+        for (const text of list) {
+            const weight = parse(text, prefix, source);
+            if (weight) return weight;
+        }
+        return null;
+    };
+
+    return first(rows, '^item weight\\W*', 'item') ||
+        first(rows, '^(?:product|item) dimensions\\b.*;\\s*', 'item') ||
+        first(prose, '\\b(?:weighs|(?:item|product|net) weight)\\W*(?:(?:is|only|just|about|around|approx(?:\\.|imately)?)\\W*)*', 'text') ||
+        first(rows, '^package weight\\W*', 'package') ||
+        first(rows, '^package dimensions\\b.*;\\s*', 'package');
 }
 
 /**
@@ -850,6 +949,7 @@ const ProductExtractor = {
     extractProductImageData,
     extractProductImageID,
     extractProductVariants,
+    extractProductWeight,
     extractProductAvailability,
     extractProductShipping,
     extractProductDelivery,

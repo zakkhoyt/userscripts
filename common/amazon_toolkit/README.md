@@ -20,6 +20,7 @@ Works in both **browser** (ViolentMonkey userscripts) and **Node.js** environmen
 - Price (current, list, savings)
 - Images (primary, additional, variants)
 - Variants (color, size, style)
+- Weight (item weight, then the bullets or description, then package weight; `source` says which)
 - Ratings, reviews, availability
 - Original URL with query parameters
 
