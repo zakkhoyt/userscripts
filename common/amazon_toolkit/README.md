@@ -21,6 +21,7 @@ Works in both **browser** (ViolentMonkey userscripts) and **Node.js** environmen
 - Images (primary, additional, variants)
 - Variants (color, size, style)
 - Weight (item weight, then the bullets or description, then package weight; `source` says which)
+- Size guide (every table, plus the row for the selected size)
 - Ratings, reviews, availability
 - Original URL with query parameters
 

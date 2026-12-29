@@ -128,6 +128,7 @@ function extractProductData(source, url) {
     const variant = extractProductVariant(doc);
     const variants = extractProductVariants(doc, asin);
     const weight = extractProductWeight(doc);
+    const sizeGuide = extractProductSizeGuide(doc, variants);
     const availability = extractProductAvailability(doc);
     const shipping = extractProductShipping(doc);
     const delivery = extractProductDelivery(doc);
@@ -148,6 +149,7 @@ function extractProductData(source, url) {
         variant,
         variants,
         weight,
+        sizeGuide,
         availability,
         shipping,
         delivery,
@@ -293,6 +295,53 @@ function extractProductWeight(doc) {
         first(prose, '\\b(?:weighs|(?:item|product|net) weight)\\W*(?:(?:is|only|just|about|around|approx(?:\\.|imately)?)\\W*)*', 'text') ||
         first(rows, '^package weight\\W*', 'package') ||
         first(rows, '^package dimensions\\b.*;\\s*', 'package');
+}
+
+/**
+ * Extracts the "Size guide" shown beside the size picker.
+ *
+ * The tables are already in the page (`table[id^="fit-sizechartv2-"]`), hidden until the link is
+ * clicked. Amazon can include the same chart more than once, in inches and in centimeters, so
+ * every table is returned, in page order.
+ *
+ * `selected` is the row for the currently selected size. Amazon names sizes differently in the
+ * two places ("X-Large" in the picker, "XL" in the guide), so both are reduced to a short form
+ * first. A guide with a single row ("One Size") always applies. When no row matches, `selected`
+ * is null instead of a guess.
+ *
+ * @param {Document} doc - DOM document
+ * @param {Array<{dimension: string, value: string}>|null} [variants] - Result of `extractProductVariants`
+ * @returns {{tables: Array<{headers: string[], rows: Object[]}>, selected: Object|null}|null}
+ *
+ * @example
+ * // Returns:
+ * // { tables: [{ headers: ['Brand Size', 'Weight'], rows: [{ 'Brand Size': 'L', 'Weight': '185 - 215lb' }] }],
+ * //   selected: { 'Brand Size': 'L', 'Weight': '185 - 215lb' } }
+ */
+function extractProductSizeGuide(doc, variants = null) {
+    const clean = (element) => (element.textContent || '').replace(/[\u200e\u200f]/g, '').replace(/\s+/g, ' ').trim();
+    const tables = [];
+    for (const table of safeQueryAll('table[id^="fit-sizechartv2-"]', doc)) {
+        const [head, ...body] = Array.from(table.rows || []).map((row) => Array.from(row.cells).map(clean));
+        if (!head || !body.length) continue;
+        const rows = body
+            .filter((cells) => cells.length === head.length)
+            .map((cells) => Object.fromEntries(head.map((name, index) => [name || `Column ${index + 1}`, cells[index]])));
+        if (rows.length) tables.push({ headers: head, rows });
+    }
+    if (!tables.length) return null;
+
+    // "X-Large" -> "XL", "XX-Large" and "2X-Large" -> "2XL", "Large-X-Large" -> "L-XL"
+    const short = (size) => String(size || '').toUpperCase()
+        .replace(/\b(X{2,})(?=-?LARGE|L\b)/g, (run) => `${run.length}X`)
+        .replace(/-?LARGE/g, 'L').replace(/MEDIUM/g, 'M').replace(/-?SMALL/g, 'S')
+        .replace(/(\d*X)-(?=[LS])/g, '$1').replace(/^([SMLX\d]+L)(\d*X+L)$/, '$1-$2').replace(/\s+/g, '');
+    const size = ((variants || []).find(({ dimension }) => dimension === 'size') || {}).value;
+    const rows = tables[0].rows;
+    const name = tables[0].headers[0];
+    const selected = rows.length === 1 ? rows[0]
+        : (size && rows.find((row) => short(row[name]) === short(size))) || null;
+    return { tables, selected };
 }
 
 /**
@@ -950,6 +999,7 @@ const ProductExtractor = {
     extractProductImageID,
     extractProductVariants,
     extractProductWeight,
+    extractProductSizeGuide,
     extractProductAvailability,
     extractProductShipping,
     extractProductDelivery,
